@@ -149,3 +149,76 @@ def barra_aforo(actual, capacidad, ancho=120):
     pct = actual / capacidad if capacidad else 0
     color = VERDE_T if pct < 0.7 else AMBAR_T if pct < 0.9 else ROJO_T
     return ft.ProgressBar(value=min(pct, 1), width=ancho, color=color, bgcolor="#262a38")
+
+
+# ---------- sensores y alertas ----------
+NIVEL_TONO = {"ok": "verde", "aviso": "ambar", "critico": "rojo"}
+NIVEL_COLOR = {"ok": VERDE_T, "aviso": AMBAR_T, "critico": ROJO_T}
+ICONOS_SENSOR = {"aforo": ft.Icons.PEOPLE, "temperatura": ft.Icons.THERMOSTAT,
+                 "caudal": ft.Icons.WATER_DROP, "humedad": ft.Icons.WATER_DROP,
+                 "calidad_aire": ft.Icons.AIR, "ruido": ft.Icons.VOLUME_UP}
+
+
+def tarjeta_sensor(ind):
+    """Tarjeta con valor, barra de progreso y color según el nivel (ok/aviso/crítico)."""
+    color = NIVEL_COLOR[ind["nivel"]]
+    fondo = TONOS[NIVEL_TONO[ind["nivel"]]][0]
+    return tarjeta(ft.Column([
+        ft.Row([ft.Container(content=ft.Icon(ICONOS_SENSOR.get(ind["clave"], ft.Icons.BAR_CHART), size=18, color=color),
+                             bgcolor=fondo, border_radius=10, padding=8),
+                ft.Text(ind["titulo"], size=12, weight=ft.FontWeight.BOLD, color=SUAVE)], spacing=10),
+        ft.Row([ft.Text(ind["valor"], size=30, weight=ft.FontWeight.BOLD, color=TEXTO),
+                ft.Text(ind["unidad"], size=14, color=color)],
+               spacing=6, vertical_alignment=ft.CrossAxisAlignment.END),
+        ft.ProgressBar(value=min(ind["pct"], 1), width=210, color=color, bgcolor="#262a38"),
+        ft.Text(ind["detalle"], size=12, color=SUAVE if ind["nivel"] == "ok" else color),
+    ], spacing=10), padding=20, ancho=250)
+
+
+def _icono_alerta(a):
+    if a["tipo"] == "fuego":
+        return ft.Icons.LOCAL_FIRE_DEPARTMENT
+    if a["tipo"] == "inundacion":
+        return ft.Icons.WATER_DROP
+    return ft.Icons.WARNING_AMBER
+
+
+def banner(a):
+    """Franja permanente mientras la alerta siga activa."""
+    critico = a["nivel"] == "critico"
+    color = ROJO_T if critico else AMBAR_T
+    return ft.Container(
+        content=ft.Row([ft.Icon(_icono_alerta(a), size=26, color=color),
+                        ft.Column([ft.Text(a["titulo"], size=14, weight=ft.FontWeight.BOLD, color=color),
+                                   ft.Text(a["mensaje"], size=12, color=TEXTO)], spacing=2, expand=True)],
+                       spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        bgcolor="#4a1f2a" if critico else "#3d3020", border=ft.Border.all(1, color),
+        border_radius=12, padding=pad(16, 12))
+
+
+def dialogo_alerta(page, nuevas):
+    """Diálogo emergente para alertas críticas nuevas (evacuación)."""
+    dlg = ft.AlertDialog(bgcolor=PANEL, title=ft.Row(
+        [ft.Icon(ft.Icons.LOCAL_FIRE_DEPARTMENT, color=ROJO_T, size=28),
+         ft.Text("¡EVACUACIÓN!", color=ROJO_T, weight=ft.FontWeight.BOLD)], spacing=10))
+    dlg.content = ft.Column([ft.Text(a["mensaje"], color=TEXTO) for a in nuevas], tight=True, width=380, spacing=10)
+    dlg.actions = [ft.TextButton(content=ft.Text("Entendido", color=ACENTO, weight=ft.FontWeight.BOLD),
+                                 on_click=lambda e: cerrar_dialogo(page, dlg))]
+    abrir_dialogo(page, dlg)
+
+
+DISPONIBILIDAD = {"disponible": ("Disponible", "verde"), "casi_lleno": ("Casi lleno", "ambar"),
+                  "lleno": ("Lleno", "rojo"), "cerrado": ("Cerrado", "gris"), None: ("Sin datos", "gris")}
+
+
+def chip_disponibilidad(estado):
+    texto, tono = DISPONIBILIDAD.get(estado, DISPONIBILIDAD[None])
+    return chip(texto, tono)
+
+
+def aviso_info(texto):
+    """Franja informativa (azul) para avisos que no son alertas."""
+    return ft.Container(
+        content=ft.Row([ft.Icon(ft.Icons.INFO, size=20, color=ACENTO),
+                        ft.Text(texto, size=12, color=TEXTO, expand=True)], spacing=12),
+        bgcolor=AZUL_F, border=ft.Border.all(1, BORDE), border_radius=12, padding=pad(16, 10))
