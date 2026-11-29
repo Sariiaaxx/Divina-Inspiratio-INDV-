@@ -1,4 +1,4 @@
-"""Dashboard del Propietario: alta y gestión de su único local."""
+"""Dashboard del Propietario: alta y gestión de su local + sensores de SU local."""
 import flet as ft
 
 from vista import componentes_vista as c
@@ -9,19 +9,35 @@ NUM = ft.KeyboardType.NUMBER
 
 class PropietarioVista(PanelBase):
     SECCIONES = [("local", ft.Icons.STOREFRONT, "Mi local"),
-                 ("estadisticas", ft.Icons.BAR_CHART, "Estadísticas")]
+                 ("sensores", ft.Icons.BAR_CHART, "Sensores")]
+
+    def en_vivo(self, clave):
+        # Sin local, «Mi local» es un formulario: no se refresca para no borrar lo escrito.
+        return clave == "sensores" or self.crud.mi_local() is not None
 
     def render(self, clave):
         bar = self.crud.mi_local()
-        if clave == "estadisticas":
-            if bar is None:
-                return ("Estadísticas", "Datos de tu local",
-                        [c.tarjeta(ft.Text("Primero da de alta tu local en «Mi local».", color=c.SUAVE))])
-            return ("Estadísticas", f"Sensores y aforo de {bar['nombre']}",
-                    [self.bloque_stats(), self.bloque_sensores()])
+        if clave == "sensores":
+            return self._sensores(bar)
         if bar is None:
             return ("Da de alta tu local", "Solo puedes tener un local en la calle", [self._formulario()])
         return ("Mi local", "Gestiona tu local", [self._gestion(bar)])
+
+    # ---------- sensores (solo de su propio local) ----------
+    def _sensores(self, bar):
+        if bar is None:
+            return ("Sensores", "Lecturas de tu local",
+                    [c.tarjeta(ft.Text("Primero da de alta tu local en «Mi local».", color=c.SUAVE))])
+        indicadores = self.sensores.indicadores(bar["id"])
+        if not indicadores:
+            return ("Sensores", f"Lecturas de {bar['nombre']}",
+                    [c.tarjeta(ft.Text("Esperando las primeras lecturas del simulador…", color=c.SUAVE))])
+        contenido = []
+        if bar["estado"] != c.ABIERTO:
+            contenido.append(c.aviso_info("Tu local está cerrado: el aforo marca 0 y los sensores están en reposo."))
+        contenido.append(ft.Row([c.tarjeta_sensor(i) for i in indicadores],
+                                wrap=True, spacing=16, run_spacing=16))
+        return ("Sensores en vivo", f"Lecturas de {bar['nombre']} · se actualizan solas", contenido)
 
     # ---------- alta ----------
     def _formulario(self):
@@ -54,14 +70,15 @@ class PropietarioVista(PanelBase):
         detalle = ft.Row([self._dato("Nº en la calle", b["numero"]),
                           self._dato("Aforo máximo", b["capacidad"]),
                           self._dato("Horario", f"{b['apertura']} – {b['cierre']}")], spacing=40, wrap=True)
-        aforo = ft.Row([
-            c.boton("−", lambda e: self.ejecutar(self.crud.ajustar_aforo(b["id"], -1)), "neutro", pequeno=True),
-            ft.Text(f"{b['aforo_actual']} / {b['capacidad']} personas", size=16,
-                    weight=ft.FontWeight.BOLD, color=c.TEXTO),
-            c.boton("+", lambda e: self.ejecutar(self.crud.ajustar_aforo(b["id"], 1)), "neutro", pequeno=True),
-        ], spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER) if abierto else \
-            ft.Text("El aforo no se registra mientras el local está cerrado.", size=13, color=c.SUAVE)
-
+        af = self.sensores.aforo_de(b["id"]) if abierto else None
+        if abierto and af:
+            aforo = [ft.Text(f"{af[0]} / {af[1]} personas", size=16, weight=ft.FontWeight.BOLD, color=c.TEXTO),
+                     c.barra_aforo(af[0], af[1], 320),
+                     ft.Text("Lo mide el sensor de distancia.", size=11, color=c.SUAVE)]
+        elif abierto:
+            aforo = [ft.Text("Esperando lecturas del sensor…", size=13, color=c.SUAVE)]
+        else:
+            aforo = [ft.Text("El aforo marca 0 mientras el local está cerrado.", size=13, color=c.SUAVE)]
         if abierto:
             cierre = c.boton("Cerrar temporalmente", lambda e: self.ejecutar(
                 self.crud.cerrar_temporal(b["id"])), "suave", icono=ft.Icons.LOCK_CLOCK)
@@ -79,9 +96,7 @@ class PropietarioVista(PanelBase):
                     c.chip_estado(b)], spacing=14),
             detalle, ft.Divider(color=c.BORDE),
             ft.Text("Aforo actual", size=12, weight=ft.FontWeight.BOLD, color=c.SUAVE),
-            aforo, c.barra_aforo(b["aforo_actual"], b["capacidad"], 320) if abierto else ft.Container(),
-            ft.Text("Hasta integrar los sensores, el aforo se registra a mano.", size=11, color=c.SUAVE),
-            ft.Divider(color=c.BORDE),
+            *aforo, ft.Divider(color=c.BORDE),
             ft.Row([c.boton("Editar local", lambda e: self._editar(b), "neutro", icono=ft.Icons.EDIT),
                     cierre, definitivo], spacing=10, wrap=True)], spacing=14))
 

@@ -2,7 +2,7 @@
 import re
 import secrets
 
-from modelo.gestor_modelo import GestorModelo
+from modelo.gestor_modelo import GestorModelo, con_bloqueo
 
 ABIERTO = "abierto"
 TEMPORAL = "cerrado_temporal"
@@ -57,6 +57,7 @@ class BaresModelo:
         return nombre, capacidad, apertura, cierre
 
     # ---------- escritura ----------
+    @con_bloqueo
     def crear(self, nombre, capacidad, numero, propietario_id, apertura="18:00", cierre="02:00"):
         nombre, capacidad, apertura, cierre = self._validar(nombre, capacidad, apertura, cierre)
         numero = self._entero(numero, "El número de calle")
@@ -70,11 +71,12 @@ class BaresModelo:
         bar = {"id": secrets.token_hex(6), "nombre": nombre, "capacidad": capacidad,
                "numero": numero, "estado": ABIERTO, "cerrado_por": None,
                "propietario_id": propietario_id, "apertura": apertura,
-               "cierre": cierre, "aforo_actual": 0}
+               "cierre": cierre}
         bares.append(bar)
         self.gestor.guardar(bares)
         return bar
 
+    @con_bloqueo
     def _modificar(self, bar_id, cambio):
         bares = self.gestor.leer()
         for b in bares:
@@ -89,24 +91,15 @@ class BaresModelo:
 
         def cambio(b):
             b.update(nombre=nombre, capacidad=capacidad, apertura=apertura, cierre=cierre)
-            b["aforo_actual"] = min(b.get("aforo_actual", 0), capacidad)
-        return self._modificar(bar_id, cambio)
-
-    def ajustar_aforo(self, bar_id, delta):
-        def cambio(b):
-            if b["estado"] != ABIERTO:
-                raise ValueError("El local está cerrado.")
-            b["aforo_actual"] = max(0, min(b["capacidad"], b.get("aforo_actual", 0) + delta))
         return self._modificar(bar_id, cambio)
 
     def cambiar_estado(self, bar_id, estado, cerrado_por=None):
         def cambio(b):
             b["estado"] = estado
             b["cerrado_por"] = None if estado == ABIERTO else cerrado_por
-            if estado != ABIERTO:
-                b["aforo_actual"] = 0
         return self._modificar(bar_id, cambio)
 
+    @con_bloqueo
     def eliminar(self, bar_id) -> bool:
         bares = self.gestor.leer()
         restantes = [b for b in bares if b.get("id") != bar_id]
@@ -115,6 +108,7 @@ class BaresModelo:
         self.gestor.guardar(restantes)
         return True
 
+    @con_bloqueo
     def eliminar_de_propietario(self, uid) -> int:
         bares = self.gestor.leer()
         restantes = [b for b in bares if b.get("propietario_id") != uid]

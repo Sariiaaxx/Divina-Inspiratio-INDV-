@@ -24,14 +24,6 @@ class CrudBaresControlador:
         return self.usuario.get("rol")
 
     # ---------- lectura ----------
-    def estado_calle(self):
-        """Lista de (numero, local|None) para los 5 huecos de la calle."""
-        try:
-            activos = {b["numero"]: b for b in self.bares.listar_activos()}
-        except ErrorAlmacenamiento:
-            activos = {}
-        return [(n, activos.get(n)) for n in NUMEROS]
-
     def numeros_ocupados(self):
         try:
             return self.bares.numeros_ocupados()
@@ -57,24 +49,6 @@ class CrudBaresControlador:
             return []
         return [dict(b, propietario_nombre=nombres.get(b.get("propietario_id"), "—"))
                 for b in lista]
-
-    def estadisticas(self):
-        if self.rol in ("admin", "autoridad"):
-            try:
-                bares = self.bares.listar_activos()
-            except ErrorAlmacenamiento:
-                bares = []
-        elif self.rol == "propietario":
-            bares = [b for b in [self.mi_local()] if b]
-        else:
-            bares = []
-        abiertos = [b for b in bares if b["estado"] == ABIERTO]
-        aforo = sum(b["aforo_actual"] for b in abiertos)
-        capacidad = sum(b["capacidad"] for b in abiertos)
-        return {"total": len(bares), "abiertos": len(abiertos),
-                "cerrados": len(bares) - len(abiertos), "aforo": aforo,
-                "capacidad": capacidad,
-                "ocupacion": round(100 * aforo / capacidad) if capacidad else 0}
 
     # ---------- permisos ----------
     def _ejecutar(self, accion, mensaje_ok):
@@ -117,15 +91,6 @@ class CrudBaresControlador:
                 raise ValueError("Solo el propietario puede editar su local.")
             self.bares.actualizar(bar_id, nombre, capacidad, apertura, cierre)
         return self._ejecutar(accion, "Local actualizado.")
-
-    def ajustar_aforo(self, bar_id, delta):
-        """Entrada/salida manual (sustituye al sensor hasta integrarlo)."""
-        def accion():
-            bar = self._bar(bar_id)
-            if not (self.rol == "propietario" and self._es_suyo(bar)):
-                raise ValueError("Solo el propietario puede registrar el aforo.")
-            self.bares.ajustar_aforo(bar_id, delta)
-        return self._ejecutar(accion, "Aforo actualizado.")
 
     def cerrar_temporal(self, bar_id):
         def accion():

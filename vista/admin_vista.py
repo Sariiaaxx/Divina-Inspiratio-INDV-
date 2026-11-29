@@ -7,18 +7,27 @@ from vista.base_vista import PanelBase
 
 class AdminVista(PanelBase):
     SECCIONES = [("dashboard", ft.Icons.DASHBOARD, "Dashboard"),
+                 ("sensores", ft.Icons.BAR_CHART, "Sensores"),
                  ("bares", ft.Icons.STOREFRONT, "Bares"),
                  ("usuarios", ft.Icons.GROUP, "Usuarios"),
-                 ("codigos", ft.Icons.VPN_KEY, "Códigos")]
+                 ("codigos", ft.Icons.VPN_KEY, "Códigos"),
+                 ("simulacion", ft.Icons.BUILD, "Simulación")]
 
     def render(self, clave):
         return getattr(self, f"_{clave}")()
+
+    def en_vivo(self, clave):
+        return clave in ("dashboard", "sensores", "bares")  # usuarios, códigos y simulación llevan acciones/formularios
 
     # ---------- secciones ----------
     def _dashboard(self):
         n_usuarios = c.stat("USUARIOS", len(self.auth.listar_usuarios()), "cuentas registradas")
         return ("Dashboard", "Resumen general de toda la calle",
-                [self.bloque_stats([n_usuarios]), self.bloque_sensores()])
+                [self.bloque_stats([n_usuarios]), self.bloque_sensores_globales()])
+
+    def _sensores(self):
+        return ("Sensores", "Todos los sensores de todos los locales · en vivo",
+                [self.bloque_stats(), self.bloque_locales_detalle()])
 
     def _bares(self):
         tabla = self.tabla_bares(self.crud.listar_bares(),
@@ -81,3 +90,22 @@ class AdminVista(PanelBase):
                         "Solo se puede usar una vez.", color=c.SUAVE),
                 ft.Text(resultado, size=24, weight=ft.FontWeight.BOLD, color=c.ACENTO, selectable=True)],
                 tight=True, width=360)))
+
+    def _simulacion(self):
+        num = c.campo("Nº de local (1-5)", keyboard_type=ft.KeyboardType.NUMBER, width=200)
+
+        def forzar(tipo):
+            ok, msg = self.sensores.forzar_evento(num.value, tipo)
+            c.notificar(self.page, msg, error=not ok)
+
+        botones = ft.Row([
+            c.boton("Incendio", lambda e: forzar("fuego"), "peligro", icono=ft.Icons.LOCAL_FIRE_DEPARTMENT),
+            c.boton("Fuga de agua", lambda e: forzar("fuga"), "suave", icono=ft.Icons.WATER_DROP),
+            c.boton("Aforo completo", lambda e: forzar("llenazo"), "suave", icono=ft.Icons.PEOPLE),
+        ], spacing=10, wrap=True)
+        return ("Simulación", "Fuerza eventos para probar las alertas",
+                [c.tarjeta(ft.Column([
+                    c.encabezado("Provocar un evento",
+                                 "Se envía al simulador (assets/simulador_sensores.py), que debe estar en marcha. "
+                                 "En funcionamiento normal los eventos ocurren al azar."),
+                    num, botones], spacing=16))])

@@ -1,4 +1,4 @@
-"""Dashboard del Vecino: vista de solo lectura de la calle."""
+"""Dashboard del Vecino: solo ve si cada local está abierto y lleno o disponible."""
 from datetime import datetime
 
 import flet as ft
@@ -11,26 +11,21 @@ class VecinoVista(PanelBase):
     SECCIONES = [("calle", ft.Icons.STOREFRONT, "La calle")]
 
     def render(self, clave):
-        pesos = [0.6, 2.2, 1.7, 2.2, 1.6]
-        filas = [c.fila(["Nº", "Local", "Estado", "Aforo disponible", "Horario"], pesos, True)]
-        for numero, b in self.crud.estado_calle():
+        pesos = [0.6, 2.4, 1.7, 2.0, 1.6]
+        filas = [c.fila(["Nº", "Local", "Estado", "Disponibilidad", "Horario"], pesos, True)]
+        for f in self.sensores.estado_calle():   # solo datos públicos: nada de temperatura ni caudal
+            b = f["bar"]
             if b is None:
-                filas.append(c.fila([str(numero), ft.Text("Sin local", color=c.SUAVE),
+                filas.append(c.fila([str(f["numero"]), ft.Text("Sin local", color=c.SUAVE),
                                      c.chip("Libre", "gris"), "—", "—"], pesos))
                 continue
-            if b["estado"] == c.ABIERTO:
-                libres = b["capacidad"] - b["aforo_actual"]
-                aforo = ft.Column([
-                    ft.Text(f"{libres} libres de {b['capacidad']}", size=13, color=c.TEXTO),
-                    c.barra_aforo(b["aforo_actual"], b["capacidad"], 140)], spacing=4)
-            else:
-                aforo = ft.Text("—", color=c.SUAVE)
-            filas.append(c.fila([str(numero),
+            filas.append(c.fila([str(f["numero"]),
                                  ft.Text(b["nombre"], size=13, weight=ft.FontWeight.BOLD, color=c.TEXTO),
-                                 c.chip_estado(b), aforo, f"{b['apertura']} – {b['cierre']}"], pesos))
-        actualizar = c.boton("Actualizar", lambda e: self.refrescar(),
-                             "suave", icono=ft.Icons.REFRESH)
+                                 c.chip_estado(b), c.chip_disponibilidad(f["disponibilidad"]),
+                                 f"{b['apertura']} – {b['cierre']}"], pesos))
+        leyenda = ft.Row([c.chip_disponibilidad("disponible"), c.chip_disponibilidad("casi_lleno"),
+                          c.chip_disponibilidad("lleno")], spacing=8)
         pie = ft.Text(f"Última actualización: {datetime.now():%H:%M:%S}", size=12, color=c.SUAVE)
-        return ("La calle", "Qué locales están abiertos y cuánto aforo queda",
-                [c.tarjeta(ft.Column([c.encabezado("Estado de los locales",
-                 "Vista de solo lectura", actualizar), ft.Column(filas, spacing=0), pie], spacing=12))])
+        return ("La calle", "Qué locales están abiertos y si tienen sitio · en vivo",
+                [c.tarjeta(ft.Column([c.encabezado("Estado de los locales", "Vista de solo lectura"),
+                                      ft.Column(filas, spacing=0), leyenda, pie], spacing=12))])

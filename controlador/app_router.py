@@ -20,10 +20,12 @@ class AppRouter:
         self.page = page
         self.auth = None
         self.crud = None
+        self.sensores = None
 
-    def registrar_controladores(self, auth, crud):
+    def registrar_controladores(self, auth, crud, sensores):
         self.auth = auth
         self.crud = crud
+        self.sensores = sensores
 
     def navegar(self, ruta: str):
         usuario = self.auth.usuario_actual if self.auth else None
@@ -35,7 +37,8 @@ class AppRouter:
         if ruta == "login":
             vista = LoginVista(self.page, self.auth)
         else:
-            vista = VISTAS_POR_ROL.get(ruta, VecinoVista)(self.page, self.auth, self.crud)
+            vista = VISTAS_POR_ROL.get(ruta, VecinoVista)(
+                self.page, self.auth, self.crud, self.sensores)
 
         self.page.controls.clear()
         self.page.add(vista.construir())
