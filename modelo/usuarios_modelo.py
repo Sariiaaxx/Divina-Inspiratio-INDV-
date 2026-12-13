@@ -1,15 +1,13 @@
-"""Modelo de usuarios (registros/usuarios.json) con roles."""
+"""Modelo de usuarios (tabla usuarios) con roles en PostgreSQL."""
 import hashlib
 import hmac
 import secrets
-from datetime import datetime
 
-from modelo.gestor_modelo import GestorModelo, ErrorAlmacenamiento
+from modelo.database_modelo import BaseDatos, ErrorIntegridad, obtener_bd, ahora
 
 ROLES = ("admin", "autoridad", "propietario", "vecino")
 ITERACIONES = 200_000
 
-# Admin Supremo preestablecido (cambia la contraseña tras el primer acceso).
 ADMIN_NOMBRE = "Admin Supremo"
 ADMIN_CORREO = "admin@divineinspiratio.com"
 ADMIN_PASSWORD = "Admin2026!"
@@ -20,15 +18,16 @@ class UsuarioExistente(Exception):
 
 
 class UsuariosModel:
-    def __init__(self, gestor: GestorModelo = None):
-        self.gestor = gestor or GestorModelo("usuarios.json")
+    def __init__(self, bd: BaseDatos = None):
+        self.db = bd or obtener_bd()
         self._asegurar_admin()
 
     # ---------- utilidades ----------
     @staticmethod
     def _hash(password: str, salt: str) -> str:
         return hashlib.pbkdf2_hmac(
-            "sha256", password.encode(), bytes.fromhex(salt), ITERACIONES).hex()
+            "sha256", password.encode(), bytes.fromhex(salt), ITERACIONES
+        ).hex()
 
     @staticmethod
     def _normalizar(correo: str) -> str:
@@ -43,70 +42,85 @@ class UsuariosModel:
             "salt": salt,
             "password_hash": self._hash(password, salt),
             "rol": rol,
-            "creado": datetime.now().isoformat(timespec="seconds"),
+            "creado": ahora(),
         }
 
+    def _insertar(self, u: dict):
+        self.db.ejecutar(
+            "INSERT INTO usuarios (id, nombre, correo, salt, password_hash, rol, creado) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (u["id"], u["nombre"], u["correo"], u["salt"], u["password_hash"], u["rol"], u["creado"]),
+        )
+
     def _asegurar_admin(self):
-        try:
-            usuarios = self.gestor.leer()
-        except ErrorAlmacenamiento:
-            usuarios = self.gestor.leer()  # tras el reinicio queda vacío
-        cambios = False
-        for u in usuarios:  # migración: roles de la Fase 1 -> vecino
-            if u.get("rol") not in ROLES:
-                u["rol"] = "vecino"
-                cambios = True
-        if not any(u.get("rol") == "admin" for u in usuarios):
-            usuarios.append(self._nuevo(ADMIN_NOMBRE, ADMIN_CORREO, ADMIN_PASSWORD, "admin"))
-            cambios = True
-        if cambios:
-            self.gestor.guardar(usuarios)
-
-    def _leer(self) -> list:
-        try:
-            return self.gestor.leer()
-        except ErrorAlmacenamiento:
+        if self.db.uno("SELECT COUNT(*) AS n FROM usuarios WHERE rol = ?", ("admin",))["n"] == 0:
             try:
-                self._asegurar_admin()  # restaura al Admin si el archivo se reinició
-            except ErrorAlmacenamiento:
+                self._insertar(self._nuevo(ADMIN_NOMBRE, ADMIN_CORREO, ADMIN_PASSWORD, "admin"))
+            except ErrorIntegridad:
                 pass
-            raise
 
-    # ---------- operaciones ----------
+    # ---------- lectura ----------
     def listar(self) -> list:
-        return self._leer()
+        return self.db.consultar("SELECT * FROM usuarios ORDER BY creado, nombre")
+
+    def contar(self) -> int:
+        return self.db.uno("SELECT COUNT(*) AS n FROM usuarios")["n"]
+
+    def listar_pagina(self, pagina: int, tamano: int):
+        """Paginación: devuelve (filas, total, pagina_real)."""
+        total = self.contar()
+        paginas = max(1, -(-total // tamano))
+        pagina = min(max(1, pagina), paginas)
+        filas = self.db.consultar(
+            "SELECT * FROM usuarios ORDER BY creado, nombre LIMIT ? OFFSET ?",
+            (tamano, (pagina - 1) * tamano),
+        )
+        return filas, total, pagina
+
+    def obtener(self, uid: str):
+        return self.db.uno("SELECT * FROM usuarios WHERE id = ?", (uid,))
 
     def buscar_por_correo(self, correo: str):
-        correo = self._normalizar(correo)
-        return next((u for u in self._leer() if u.get("correo") == correo), None)
+        return self.db.uno("SELECT * FROM usuarios WHERE correo = ?", (self._normalizar(correo),))
 
+    def directorio(self, excluir_id: str) -> list:
+        """Contactos para mensajería: sin correo ni datos de acceso."""
+        return self.db.consultar(
+            "SELECT u.id, u.nombre, u.rol, b.nombre AS local FROM usuarios u "
+            "LEFT JOIN bares b ON b.propietario_id = u.id AND b.estado <> 'cerrado_permanente' "
+            "WHERE u.id <> ? ORDER BY u.nombre",
+            (excluir_id,),
+        )
+
+    # ---------- escritura ----------
     def registrar(self, nombre: str, correo: str, password: str, rol: str = "vecino") -> dict:
         if rol not in ROLES or rol == "admin":
             raise ValueError("Rol no permitido en el registro.")
-        usuarios = self._leer()
-        if any(u.get("correo") == self._normalizar(correo) for u in usuarios):
-            raise UsuarioExistente(correo)
         usuario = self._nuevo(nombre, correo, password, rol)
-        usuarios.append(usuario)
-        self.gestor.guardar(usuarios)
+        try:
+            self._insertar(usuario)
+        except ErrorIntegridad:
+            raise UsuarioExistente(usuario["correo"])
         return usuario
 
     def eliminar(self, uid: str):
-        """Elimina y devuelve el usuario, o None si no existe."""
-        usuarios = self._leer()
-        for i, u in enumerate(usuarios):
-            if u.get("id") == uid:
-                borrado = usuarios.pop(i)
-                self.gestor.guardar(usuarios)
-                return borrado
-        return None
+        """Elimina el usuario, el código de invitación usado por él y (en cascada) su local y mensajes."""
+        with self.db.transaccion():
+            usuario = self.obtener(uid)
+            if usuario is None:
+                return None
+            correo = self._normalizar(usuario["correo"])
+            self.db.ejecutar("DELETE FROM codigos_invitacion WHERE LOWER(usado_por) = ?", (correo,))
+            self.db.ejecutar("DELETE FROM usuarios WHERE id = ?", (uid,))
+        return usuario
 
     def validar_credenciales(self, correo: str, password: str):
         usuario = self.buscar_por_correo(correo)
         if not usuario:
+            self._hash(password, secrets.token_hex(16))
             return None
         try:
             calculado = self._hash(password, usuario["salt"])
-        except (KeyError, ValueError):
+        except ValueError:
             return None
-        return usuario if hmac.compare_digest(usuario.get("password_hash", ""), calculado) else None
+        return usuario if hmac.compare_digest(usuario["password_hash"], calculado) else None
