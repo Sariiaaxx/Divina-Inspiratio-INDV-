@@ -1,312 +1,530 @@
 #!/usr/bin/env python3
+"""Simulador de sensores en PostgreSQL + Panel de Control Interactivo de los 5 Protocolos.
+
+Uso:
+    python assets/simulador_sensores.py             # Abre el panel interactivo en Flet
+    python assets/simulador_sensores.py --headless  # Ejecución continua en terminal
 """
-Simulador autónomo de sensores - Divine Inspiratio.
-
-Se ejecuta APARTE de la aplicación (otra terminal):
-
-    python assets/simulador_sensores.py
-
-Cada pocos segundos lee registros/bares.json y escribe en registros/sensores.json
-las lecturas de cada local:
-  * Sensor de distancia (aforo): entradas, salidas y estado disponible/casi lleno/lleno.
-  * Sensor de temperatura (°C).
-  * Sensor de caudal (L/min).
-  * Extras ya preparados (humedad, ruido, calidad del aire): pon "activo": True en SENSORES.
-
-Local cerrado -> aforo 0 y sensores en reposo.
-Solo usa la librería estándar y no importa nada de la aplicación.
-"""
-import argparse
-import json
-import os
-import random
-import sys
-import time
 from datetime import datetime
 from pathlib import Path
+import random
+import sys
+import threading
+import time
 
-# ---------- rutas (relativas a la raíz del proyecto, funcionan desde cualquier directorio) ----------
 RAIZ = Path(__file__).resolve().parent.parent
-REGISTROS = RAIZ / "registros"
-ARCHIVO_BARES = REGISTROS / "bares.json"
-ARCHIVO_SENSORES = REGISTROS / "sensores.json"
-ARCHIVO_EVENTOS = REGISTROS / "eventos_simulador.json"   # eventos forzados desde el panel del Admin
+if str(RAIZ) not in sys.path:
+    sys.path.insert(0, str(RAIZ))
 
-INTERVALO = 3.0            # segundos entre lecturas
-LIMITE_CASI_LLENO = 0.85   # aforo >= 85 % -> "casi lleno"
+import flet as ft
 
+from modelo.bares_modelo import BaresModelo, ABIERTO, TEMPORAL
+from modelo.database_modelo import obtener_bd, ahora
+from modelo.reservas_modelo import ReservasModelo
+from modelo.sensores_modelo import SensoresModelo
+from controlador.sensores_controlador import (
+    UMBRAL_CAUDAL_INUNDACION,
+    UMBRAL_TEMP_INCENDIO,
+    UMBRAL_TEMP_FRIO,
+    umbral_ruido_actual,
+)
 
-def temp_base(ahora):
-    """Temperatura de climatización según la estación."""
-    if ahora.month in (12, 1, 2):
-        return 21.0     # invierno: calefacción
-    if ahora.month in (6, 7, 8):
-        return 24.5     # verano: aire acondicionado
-    return 22.5
-
-
-# ---------- definición de sensores (para añadir uno nuevo, basta una entrada aquí) ----------
-SENSORES = {
-    "temperatura": {"activo": True, "unidad": "°C", "max": 80, "decimales": 1, "reposo": 18.0,
-                    "normal": lambda ocup, ahora: temp_base(ahora) + 2.5 * ocup,
-                    "alfa": 0.15, "ruido": 0.2, "aviso": 35, "critico": 50,
-                    "alerta": ("fuego", 50, 40)},              # (tipo, umbral ON, umbral OFF)
-    "caudal": {"activo": True, "unidad": "L/min", "max": 40, "decimales": 1, "reposo": 0.0,
-               "normal": lambda ocup, ahora: 1.0 + 5.0 * ocup,
-               "alfa": 0.30, "ruido": 0.4, "aviso": 15, "critico": 25,
-               "alerta": ("fuga", 25, 18)},
-    # --- extras (desactivados): cambia "activo" a True para simularlos ---
-    "humedad": {"activo": False, "unidad": "%", "max": 100, "decimales": 1, "reposo": 45.0,
-                "normal": lambda ocup, ahora: 50.0 + 8 * ocup,
-                "alfa": 0.15, "ruido": 0.8, "aviso": 70, "critico": 85,
-                "alerta": ("inundacion", 85, 75)},
-    "ruido": {"activo": False, "unidad": "dB", "max": 120, "decimales": 0, "reposo": 35.0,
-              "normal": lambda ocup, ahora: 52.0 + 20 * ocup,
-              "alfa": 0.35, "ruido": 2.0, "aviso": 76, "critico": 80,
-              "alerta": ("ruido", 80, 76)},
-    "calidad_aire": {"activo": False, "unidad": "µg/m³", "max": 150, "decimales": 0, "reposo": 8.0,
-                     "normal": lambda ocup, ahora: 12.0 + 8 * ocup,
-                     "alfa": 0.30, "ruido": 2.0, "aviso": 50, "critico": 80,
-                     "alerta": ("humo", 80, 50)},
-}
-
-# Eventos anómalos: "prob" = probabilidad por lectura y local abierto; "duracion" en lecturas.
-EVENTOS = {
-    "fuego": {"sensor": "temperatura", "objetivo": 75.0, "alfa": 0.25, "duracion": (10, 14), "prob": 0.0015},
-    "fuga": {"sensor": "caudal", "objetivo": 45.0, "alfa": 0.35, "duracion": (8, 14), "prob": 0.006},
-    "llenazo": {"sensor": None, "duracion": (6, 12), "prob": 0.010},   # aforo hasta el máximo
-    "inundacion": {"sensor": "humedad", "objetivo": 98.0, "alfa": 0.30, "duracion": (10, 16), "prob": 0.004},
-    "ruido_alto": {"sensor": "ruido", "objetivo": 96.0, "alfa": 0.50, "duracion": (3, 10), "prob": 0.012},
-    "humo": {"sensor": "calidad_aire", "objetivo": 140.0, "alfa": 0.50, "duracion": (4, 14), "prob": 0.010},
+UNIDADES = {
+    "temperatura": "°C",
+    "caudal": "L/min",
+    "humedad": "%",
+    "ruido": "dB",
+    "calidad_aire": "µg/m³",
 }
 
 
-def sensores_activos():
-    return [n for n, c in SENSORES.items() if c["activo"]]
+class MotorSimulador:
+    def __init__(self):
+        self.bd = obtener_bd()
+        self.bares = BaresModelo(self.bd)
+        self.sensores = SensoresModelo(self.bd)
+        self.reservas = ReservasModelo(self.bd)
+        self.estado_actual: dict[str, dict] = {}
+        self.forzados: dict[str, dict] = {}
+        self.ultimo_mensaje: str = "Listo para simular"
+
+    def _registrar(self, msg: str):
+        self.ultimo_mensaje = f"[{datetime.now():%H:%M:%S}] {msg}"
+        print(self.ultimo_mensaje)
+
+    def _valores_base(self, bar: dict) -> dict:
+        abierto = bar["estado"] == ABIERTO
+        prev = self.estado_actual.get(bar["id"], {})
+        if not abierto:
+            return {
+                "aforo": 0,
+                "temperatura": round(random.uniform(16.0, 19.0), 1),
+                "caudal": 0.0,
+                "humedad": round(random.uniform(42.0, 52.0), 1),
+                "ruido": round(random.uniform(32.0, 38.0), 1),
+                "calidad_aire": round(random.uniform(10.0, 18.0), 1),
+            }
+        cap = bar["capacidad"]
+        prev_af = prev.get("aforo", random.randint(0, max(1, cap // 2)))
+        delta_af = random.randint(-2, 3)
+        aforo = max(0, min(cap, prev_af + delta_af))
+        return {
+            "aforo": aforo,
+            "temperatura": round(min(26.0, max(18.0, prev.get("temperatura", 21.5) + random.uniform(-0.4, 0.4))), 1),
+            "caudal": round(max(0.0, min(6.0, prev.get("caudal", 1.2) + random.uniform(-0.3, 0.3))), 1),
+            "humedad": round(min(68.0, max(38.0, prev.get("humedad", 48.0) + random.uniform(-1.0, 1.0))), 1),
+            "ruido": round(min(62.0, max(45.0, prev.get("ruido", 54.0) + random.uniform(-2.0, 2.0))), 1),
+            "calidad_aire": round(min(45.0, max(12.0, prev.get("calidad_aire", 22.0) + random.uniform(-2.0, 2.0))), 1),
+        }
+
+    def reabrir_si_protocolo(self, bar_ids: list[str]):
+        """Reabre los locales que estuvieran cerrados por un protocolo anterior para poder probar otro."""
+        for b in self.bares.listar_activos():
+            if b["id"] in bar_ids and b["estado"] == TEMPORAL and b.get("cerrado_por") == "protocolo":
+                self.bares.cambiar_estado(b["id"], ABIERTO)
+
+    def aplicar_manual(self, bar_ids: list[str], valores: dict, reabrir_previos: bool = False):
+        if reabrir_previos:
+            self.reabrir_si_protocolo(bar_ids)
+        for bid in bar_ids:
+            self.forzados[bid] = dict(valores)
+        self.tick()
+
+    def restablecer_normal(self):
+        self.forzados.clear()
+        activos = self.bares.listar_activos()
+        self.reabrir_si_protocolo([b["id"] for b in activos])
+        self.tick()
+
+    def tick(self):
+        activos = self.bares.listar_activos()
+        if not activos:
+            return
+
+        for ev in self.sensores.tomar_eventos():
+            bar_ev = next((b for b in activos if b["numero"] == ev["numero"]), None)
+            if not bar_ev:
+                continue
+            tipo = ev["tipo"]
+            bid = bar_ev["id"]
+            if tipo == "fuego":
+                self.forzados[bid] = {"temperatura": 64.0}
+            elif tipo in ("fuga", "inundacion"):
+                self.forzados[bid] = {"caudal": 33.0}
+            elif tipo == "frio":
+                self.reabrir_si_protocolo([bid])
+                self.forzados[bid] = {"temperatura": 10.5}
+            elif tipo == "ruido":
+                self.reabrir_si_protocolo([bid])
+                self.forzados[bid] = {"ruido": 92.0}
+            elif tipo == "llenazo":
+                self.reabrir_si_protocolo([bid])
+                self.forzados[bid] = {"aforo": bar_ev["capacidad"]}
+            self._registrar(f"Evento remoto recibido: {tipo} -> Local {ev['numero']}")
+
+        # Refrescar activos tras posibles reaperturas
+        activos = self.bares.listar_activos()
+        ts = ahora()
+        limite_ruido = umbral_ruido_actual()
+        inundacion_detectada = False
+        registros = []
+        lecturas = []
+
+        for bar in activos:
+            bid = bar["id"]
+            vals = self._valores_base(bar)
+            if bid in self.forzados:
+                vals.update(self.forzados[bid])
+            self.estado_actual[bid] = vals
+
+            abierto = bar["estado"] == ABIERTO
+            cap = bar["capacidad"]
+            aforo = min(int(vals["aforo"]), cap) if abierto else 0
+            alertas = {}
+
+            temp = float(vals["temperatura"])
+            caudal = float(vals["caudal"])
+            humedad = float(vals["humedad"])
+            ruido = float(vals["ruido"])
+            aire = float(vals["calidad_aire"])
+
+            # 1. Protocolo de Caudal (Inundación en bajos)
+            if caudal > UMBRAL_CAUDAL_INUNDACION:
+                inundacion_detectada = True
+                alertas["inundacion"] = {"desde": ts, "ticks": 1}
+
+            # 2. Protocolo de Altas Temperaturas (Incendio)
+            if temp > UMBRAL_TEMP_INCENDIO:
+                alertas["fuego"] = {"desde": ts, "ticks": 1}
+                if abierto:
+                    self.bares.cambiar_estado(bid, TEMPORAL, cerrado_por="protocolo")
+                    n_can = self.reservas.cancelar_por_bar(
+                        bid, "Cancelada automáticamente por protocolo de incendio."
+                    )
+                    abierto = False
+                    aforo = 0
+                    self._registrar(
+                        f"PROTOCOLO INCENDIO en «{bar['nombre']}»: cerrado y {n_can} reservas canceladas."
+                    )
+
+            # 3. Protocolo de Bajas Temperaturas (Aviso preventivo frío)
+            if abierto and temp < UMBRAL_TEMP_FRIO:
+                alertas["frio"] = {"desde": ts, "ticks": 1}
+
+            # 4. Protocolo de Ruido (Control acústico nocturno)
+            if abierto and ruido > limite_ruido:
+                alertas["ruido"] = {"desde": ts, "ticks": 1}
+
+            # 5. Protocolo de Proximidad (Aforo máximo)
+            if abierto and aforo >= cap:
+                alertas["llenazo"] = {"desde": ts, "ticks": 1}
+
+            estados_sensor = {
+                "temperatura": "critico" if temp > UMBRAL_TEMP_INCENDIO else ("aviso" if temp < UMBRAL_TEMP_FRIO else "normal"),
+                "caudal": "critico" if caudal > UMBRAL_CAUDAL_INUNDACION else ("aviso" if caudal > 15.0 else "normal"),
+                "humedad": "critico" if humedad > 88.0 else ("aviso" if humedad > 75.0 else "normal"),
+                "ruido": "critico" if ruido > limite_ruido else ("aviso" if ruido > limite_ruido - 5 else "normal"),
+                "calidad_aire": "critico" if aire > 100.0 else ("aviso" if aire > 60.0 else "normal"),
+            }
+
+            registros.append({
+                "bar_id": bid,
+                "abierto": abierto,
+                "timestamp": ts,
+                "aforo": {
+                    "actual": aforo,
+                    "maximo": cap,
+                    "entradas": aforo,
+                    "salidas": max(0, cap - aforo) if abierto else 0,
+                },
+                "alertas": alertas,
+                "evento": None,
+            })
+
+            lecturas.append((
+                bid, "aforo", float(aforo), "personas",
+                "critico" if aforo >= cap and abierto else "normal", abierto, ts,
+            ))
+            for tipo_s, unidad in UNIDADES.items():
+                lecturas.append((bid, tipo_s, float(vals[tipo_s]), unidad, estados_sensor[tipo_s], abierto, ts))
+
+        self.sensores.guardar_tick(registros, lecturas)
+
+        if inundacion_detectada:
+            cerrados = self.bares.cerrar_todos_por_protocolo()
+            canceladas = self.reservas.cancelar_todas_protocolo(
+                "Cancelada automáticamente por protocolo de inundación en los bajos."
+            )
+            if cerrados or canceladas:
+                self._registrar(
+                    f"PROTOCOLO INUNDACIÓN GLOBAL: {cerrados} bares cerrados y {canceladas} reservas canceladas."
+                )
 
 
-def evento_disponible(tipo):
-    ev = EVENTOS.get(tipo)
-    return bool(ev) and (ev["sensor"] is None or SENSORES[ev["sensor"]]["activo"])
+def iniciar_panel_flet(page: ft.Page):
+    page.title = "Simulador de Sensores & Protocolos · Divine Inspiratio"
+    page.theme_mode = ft.ThemeMode.DARK
+    page.bgcolor = "#101117"
+    page.padding = 20
 
+    motor = MotorSimulador()
+    auto_activo = {"valor": True}
+    seleccion = {"destino": "todos"}
+    lock_tick = threading.Lock()
 
-# ---------- JSON seguro (Windows: reintenta si otro proceso tiene el archivo abierto) ----------
-def leer_json(ruta, defecto):
-    for intento in range(6):
-        try:
-            with open(ruta, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except FileNotFoundError:
-            return defecto
-        except (PermissionError, json.JSONDecodeError, OSError):
-            time.sleep(0.05 * (intento + 1))
-    return defecto
+    estado_lbl = ft.Text("Simulación automática: ACTIVA (cada 3 s)", color="#5fdc9a", weight=ft.FontWeight.BOLD)
+    feedback_lbl = ft.Text("Pulsa un protocolo o ajusta los sliders para enviar valores.", size=12, color="#7c9bff")
 
+    s_temp = ft.Slider(min=0, max=80, divisions=160, value=21.5, label="{value} °C")
+    s_caudal = ft.Slider(min=0, max=40, divisions=80, value=1.5, label="{value} L/min")
+    s_hum = ft.Slider(min=0, max=100, divisions=100, value=48, label="{value} %")
+    s_ruido = ft.Slider(min=30, max=120, divisions=90, value=55, label="{value} dB")
+    s_aire = ft.Slider(min=0, max=150, divisions=150, value=22, label="{value} µg/m³")
+    s_aforo = ft.Slider(min=0, max=200, divisions=200, value=10, label="{value} pers.")
 
-def escribir_json_seguro(ruta, datos):
-    """Escribe en un temporal y lo sustituye de golpe: nadie lee un JSON a medias."""
-    ruta.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ruta.with_name(f"{ruta.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(datos, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    for _ in range(20):
-        try:
-            os.replace(tmp, ruta)
-            return True
-        except PermissionError:       # un lector lo tiene abierto un instante
-            time.sleep(0.05)
-    try:
-        tmp.unlink()
-    except OSError:
-        pass
-    return False
+    lbl_temp = ft.Text("21.5 °C", width=85, color="#ffffff")
+    lbl_caudal = ft.Text("1.5 L/min", width=85, color="#ffffff")
+    lbl_hum = ft.Text("48 %", width=85, color="#ffffff")
+    lbl_ruido = ft.Text("55 dB", width=85, color="#ffffff")
+    lbl_aire = ft.Text("22 µg/m³", width=85, color="#ffffff")
+    lbl_aforo = ft.Text("10 pers.", width=85, color="#ffffff")
 
+    def enlazar_slider(slider, lbl, sufijo, dec=1):
+        def on_ch(e):
+            v = round(slider.value, dec) if dec else int(round(slider.value))
+            lbl.value = f"{v} {sufijo}"
+            page.update()
+        slider.on_change = on_ch
 
-# ---------- lógica de simulación ----------
-def estado_aforo(actual, maximo):
-    if actual >= maximo:
-        return "lleno"
-    return "casi_lleno" if actual >= maximo * LIMITE_CASI_LLENO else "disponible"
+    enlazar_slider(s_temp, lbl_temp, "°C", 1)
+    enlazar_slider(s_caudal, lbl_caudal, "L/min", 1)
+    enlazar_slider(s_hum, lbl_hum, "%", 0)
+    enlazar_slider(s_ruido, lbl_ruido, "dB", 0)
+    enlazar_slider(s_aire, lbl_aire, "µg/m³", 0)
+    enlazar_slider(s_aforo, lbl_aforo, "pers.", 0)
 
+    selector_row = ft.Row(wrap=True, spacing=8)
 
-def lectura(nombre, valor):
-    cfg = SENSORES[nombre]
-    valor = round(max(0.0, valor), cfg["decimales"])
-    estado = "critico" if valor >= cfg["critico"] else "aviso" if valor >= cfg["aviso"] else "normal"
-    return {"valor": valor, "unidad": cfg["unidad"], "estado": estado, "max": cfg["max"]}
+    def reconstruir_selector():
+        bares = motor.bares.listar_activos()
+        opciones = [("todos", "Toda la calle (1-5)")] + [
+            (b["id"], f"Local {b['numero']} · {b['nombre']} (cap. {b['capacidad']})") for b in bares
+        ]
+        selector_row.controls = [
+            ft.Container(
+                content=ft.Text(
+                    etq,
+                    size=12,
+                    weight=ft.FontWeight.BOLD,
+                    color="#0f1220" if seleccion["destino"] == k else "#ffffff",
+                ),
+                bgcolor="#7c9bff" if seleccion["destino"] == k else "#1b1e2a",
+                border=ft.Border.all(1, "#2f3342"),
+                border_radius=16,
+                padding=ft.Padding(left=12, right=12, top=6, bottom=6),
+                ink=True,
+                on_click=lambda e, k=k: elegir_destino(k),
+            )
+            for k, etq in opciones
+        ]
 
+    def elegir_destino(k):
+        seleccion["destino"] = k
+        bares = motor.bares.listar_activos()
+        if k != "todos":
+            bar_sel = next((b for b in bares if b["id"] == k), None)
+            if bar_sel:
+                cap = max(1, int(bar_sel["capacidad"]))
+                s_aforo.max = max(cap, 50)
+                s_aforo.divisions = int(s_aforo.max)
+                if s_aforo.value > cap:
+                    s_aforo.value = cap
+                    lbl_aforo.value = f"{cap} pers."
+        reconstruir_selector()
+        page.update()
 
-def registro_inicial(bar, ahora):
-    return {"bar_id": bar["id"], "numero": bar["numero"], "nombre": bar["nombre"], "abierto": False,
-            "timestamp": ahora.isoformat(timespec="seconds"),
-            "aforo": {"actual": 0, "maximo": int(bar["capacidad"]), "entradas": 0, "salidas": 0,
-                      "estado": "cerrado"},
-            "sensores": {n: lectura(n, SENSORES[n]["reposo"]) for n in sensores_activos()},
-            "alertas": {}, "evento": None}
+    def ids_objetivo() -> list[str]:
+        bares = motor.bares.listar_activos()
+        if seleccion["destino"] == "todos":
+            return [b["id"] for b in bares]
+        return [seleccion["destino"]]
 
+    def aplicar_sliders(e):
+        with lock_tick:
+            ids = ids_objetivo()
+            if not ids:
+                feedback_lbl.value = "No hay bares dados de alta en la calle."
+                page.update()
+                return
+            vals = {
+                "temperatura": round(s_temp.value, 1),
+                "caudal": round(s_caudal.value, 1),
+                "humedad": round(s_hum.value, 1),
+                "ruido": round(s_ruido.value, 1),
+                "calidad_aire": round(s_aire.value, 1),
+                "aforo": int(round(s_aforo.value)),
+            }
+            seguro = vals["temperatura"] <= UMBRAL_TEMP_INCENDIO and vals["caudal"] <= UMBRAL_CAUDAL_INUNDACION
+            motor.aplicar_manual(ids, vals, reabrir_previos=seguro)
+            feedback_lbl.value = (
+                f"Aplicado ({len(ids)} local/es): Temp {vals['temperatura']}°C · "
+                f"Caudal {vals['caudal']} L/min · Ruido {vals['ruido']} dB · Aforo {vals['aforo']}"
+            )
+            reconstruir_selector()
+        page.update()
 
-def evento_aleatorio():
-    for tipo, ev in EVENTOS.items():
-        if evento_disponible(tipo) and random.random() < ev["prob"]:
-            return {"tipo": tipo, "restante": random.randint(*ev["duracion"])}
-    return None
+    def disparar_protocolo(tipo: str):
+        with lock_tick:
+            bares = motor.bares.listar_activos()
+            if not bares:
+                feedback_lbl.value = "No hay bares activos para disparar el protocolo."
+                page.update()
+                return
+            ids = ids_objetivo()
+            if tipo == "inundacion":
+                s_caudal.value = 32.0
+                lbl_caudal.value = "32.0 L/min"
+                motor.aplicar_manual([b["id"] for b in bares], {"caudal": 32.0}, reabrir_previos=False)
+                feedback_lbl.value = "Protocolo 1 activado: Caudal 32.0 L/min -> Todos los locales cerrados."
+            elif tipo == "incendio":
+                objetivo = [ids[0]]
+                bar_obj = next((b for b in bares if b["id"] == objetivo[0]), bares[0])
+                s_temp.value = 62.0
+                lbl_temp.value = "62.0 °C"
+                motor.aplicar_manual(objetivo, {"temperatura": 62.0}, reabrir_previos=False)
+                feedback_lbl.value = f"Protocolo 2 activado: 62.0 °C en «{bar_obj['nombre']}» -> Incendio y cierre."
+            elif tipo == "frio":
+                s_temp.value = 10.5
+                lbl_temp.value = "10.5 °C"
+                motor.aplicar_manual(ids, {"temperatura": 10.5}, reabrir_previos=True)
+                feedback_lbl.value = "Protocolo 3 activado: 10.5 °C -> Aviso preventivo de frío enviado."
+            elif tipo == "ruido":
+                s_ruido.value = 92
+                lbl_ruido.value = "92 dB"
+                motor.aplicar_manual(ids, {"ruido": 92.0}, reabrir_previos=True)
+                feedback_lbl.value = "Protocolo 4 activado: 92 dB -> Notificación acústica enviada a Policía."
+            elif tipo == "proximidad":
+                cap_max = 0
+                motor.reabrir_si_protocolo(ids)
+                for b in bares:
+                    if b["id"] in ids:
+                        cap_b = int(b["capacidad"])
+                        cap_max = max(cap_max, cap_b)
+                        motor.forzados[b["id"]] = {"aforo": cap_b}
+                s_aforo.max = max(200, cap_max)
+                s_aforo.divisions = int(s_aforo.max)
+                s_aforo.value = cap_max
+                lbl_aforo.value = f"{cap_max} pers."
+                motor.tick()
+                feedback_lbl.value = "Protocolo 5 activado: Aforo al 100% -> Local(es) marcado(s) como LLENO."
+            elif tipo == "normal":
+                s_temp.value, lbl_temp.value = 21.5, "21.5 °C"
+                s_caudal.value, lbl_caudal.value = 1.5, "1.5 L/min"
+                s_hum.value, lbl_hum.value = 48, "48 %"
+                s_ruido.value, lbl_ruido.value = 55, "55 dB"
+                s_aire.value, lbl_aire.value = 22, "22 µg/m³"
+                s_aforo.value, lbl_aforo.value = 8, "8 pers."
+                motor.restablecer_normal()
+                feedback_lbl.value = "Valores normales restablecidos y locales reabiertos."
+            reconstruir_selector()
+        page.update()
 
+    def toggle_auto(e):
+        auto_activo["valor"] = not auto_activo["valor"]
+        estado_lbl.value = (
+            "Simulación automática: ACTIVA (cada 3 s)"
+            if auto_activo["valor"]
+            else "Simulación automática: PAUSADA (solo manual)"
+        )
+        estado_lbl.color = "#5fdc9a" if auto_activo["valor"] else "#f0b35a"
+        page.update()
 
-def actualizar_alertas(r, ahora_iso):
-    """Activa/desactiva alertas con histéresis (no parpadean en el umbral)."""
-    activas = r["alertas"]
-    for nombre in sensores_activos():
-        tipo, on, off = SENSORES[nombre]["alerta"]
-        valor = r["sensores"][nombre]["valor"]
-        if tipo in activas:
-            if valor < off:
-                del activas[tipo]
-            else:
-                activas[tipo]["ticks"] += 1
-        elif valor >= on:
-            activas[tipo] = {"desde": ahora_iso, "ticks": 1}
+    def fila_slider(titulo, slider, lbl):
+        return ft.Row(
+            [
+                ft.Text(titulo, width=160, color="#8b8fa3", size=13),
+                ft.Container(content=slider, expand=True),
+                lbl,
+            ],
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
 
+    def btn_proto(texto, color_bg, color_txt, clave):
+        return ft.Container(
+            content=ft.Text(texto, size=12, weight=ft.FontWeight.BOLD, color=color_txt),
+            bgcolor=color_bg,
+            border_radius=10,
+            padding=ft.Padding(left=12, right=12, top=9, bottom=9),
+            ink=True,
+            on_click=lambda e, c=clave: disparar_protocolo(c),
+        )
 
-def simular_bar(r, bar, abierto, ahora):
-    cap = int(bar["capacidad"])
-    r.update(numero=bar["numero"], nombre=bar["nombre"], abierto=abierto,
-             timestamp=ahora.isoformat(timespec="seconds"))
-    aforo = r["aforo"]
-    aforo["maximo"] = cap
-    for n in sensores_activos():                       # sensor nuevo activado -> aparece solo
-        r["sensores"].setdefault(n, lectura(n, SENSORES[n]["reposo"]))
-    for n in [k for k in r["sensores"] if k not in sensores_activos()]:
-        del r["sensores"][n]                           # sensor desactivado -> desaparece
+    reconstruir_selector()
+    with lock_tick:
+        motor.tick()
 
-    if not abierto:                                    # local cerrado: aforo 0 y sensores en reposo
-        aforo.update(actual=0, estado="cerrado")
-        for n in sensores_activos():
-            r["sensores"][n] = lectura(n, SENSORES[n]["reposo"])
-        r["alertas"], r["evento"] = {}, None
-        return
+    panel = ft.Column(
+        [
+            ft.Row(
+                [
+                    ft.Text("Panel de Control del Simulador IoT", size=22, weight=ft.FontWeight.BOLD, color="#ffffff"),
+                    estado_lbl,
+                    ft.OutlinedButton(content=ft.Text("Pausar / Reanudar"), on_click=toggle_auto),
+                ],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            ),
+            feedback_lbl,
+            ft.Text("1. Selecciona el ámbito objetivo:", size=13, color="#8b8fa3"),
+            selector_row,
+            ft.Container(
+                bgcolor="#1b1e2a",
+                border=ft.Border.all(1, "#2f3342"),
+                border_radius=14,
+                padding=16,
+                content=ft.Column(
+                    [
+                        ft.Text("2. Disparo rápido de los 5 Protocolos de Emergencia", size=15, weight=ft.FontWeight.BOLD),
+                        ft.Row(
+                            [
+                                btn_proto("1. Caudal / Inundación (Global)", "#3d2230", "#ff8a9a", "inundacion"),
+                                btn_proto("2. Altas Temp. / Incendio", "#3d2230", "#ff8a9a", "incendio"),
+                                btn_proto("3. Bajas Temp. / Aviso Frío", "#222a47", "#7c9bff", "frio"),
+                                btn_proto("4. Ruido Nocturno (Policía)", "#3d3020", "#f0b35a", "ruido"),
+                                btn_proto("5. Proximidad / Llenazo", "#3d3020", "#f0b35a", "proximidad"),
+                                btn_proto("Restablecer Normales", "#1c3a2e", "#5fdc9a", "normal"),
+                            ],
+                            wrap=True,
+                            spacing=8,
+                        ),
+                    ],
+                    spacing=10,
+                ),
+            ),
+            ft.Container(
+                bgcolor="#1b1e2a",
+                border=ft.Border.all(1, "#2f3342"),
+                border_radius=14,
+                padding=16,
+                content=ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                ft.Text("3. Ajuste manual de sensores", size=15, weight=ft.FontWeight.BOLD),
+                                ft.Container(
+                                    content=ft.Text(
+                                        "Aplicar valores ahora",
+                                        size=13,
+                                        weight=ft.FontWeight.BOLD,
+                                        color="#0f1220",
+                                    ),
+                                    bgcolor="#7c9bff",
+                                    border_radius=10,
+                                    padding=ft.Padding(left=14, right=14, top=8, bottom=8),
+                                    ink=True,
+                                    on_click=aplicar_sliders,
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
+                        fila_slider("Temperatura (°C)", s_temp, lbl_temp),
+                        fila_slider("Caudal agua (L/min)", s_caudal, lbl_caudal),
+                        fila_slider("Humedad (%)", s_hum, lbl_hum),
+                        fila_slider("Ruido (dB)", s_ruido, lbl_ruido),
+                        fila_slider("Calidad aire (µg/m³)", s_aire, lbl_aire),
+                        fila_slider("Aforo (personas)", s_aforo, lbl_aforo),
+                    ],
+                    spacing=6,
+                ),
+            ),
+        ],
+        spacing=14,
+        scroll=ft.ScrollMode.AUTO,
+        expand=True,
+    )
 
-    # --- sensor de distancia: entradas y salidas ---
-    ev = r.get("evento") or evento_aleatorio()
-    r["evento"] = ev
-    tipo_ev = ev["tipo"] if ev else None
-    actual = min(aforo["actual"], cap)
-    if "fuego" in r["alertas"]:                        # evacuación
-        entradas, salidas = 0, random.randint(3, 8)
-    elif tipo_ev == "llenazo":                         # pico: la gente entra hasta el máximo
-        entradas, salidas = random.randint(3, 6), 0
-    else:
-        ocup = actual / cap
-        entradas = random.randint(0, 3) if random.random() < 0.75 else 0
-        salidas = random.randint(0, 3) if random.random() < 0.2 + 0.6 * ocup else 0
-    nuevo = max(0, min(cap, actual + entradas - salidas))   # nunca supera el aforo máximo
-    aforo["entradas"] += max(0, nuevo - actual)
-    aforo["salidas"] += max(0, actual - nuevo)
-    aforo["actual"], aforo["estado"] = nuevo, estado_aforo(nuevo, cap)
+    page.add(panel)
 
-    # --- resto de sensores: tienden a su valor normal (o al del evento) con ruido ---
-    ocup = nuevo / cap
-    for n in sensores_activos():
-        cfg = SENSORES[n]
-        objetivo, alfa = cfg["normal"](ocup, ahora), cfg["alfa"]
-        if ev and EVENTOS[ev["tipo"]]["sensor"] == n:
-            objetivo, alfa = EVENTOS[ev["tipo"]]["objetivo"], EVENTOS[ev["tipo"]]["alfa"]
-        v = r["sensores"][n]["valor"]
-        v += (objetivo - v) * alfa + random.gauss(0, cfg["ruido"])
-        r["sensores"][n] = lectura(n, v)
-    if ev:
-        ev["restante"] -= 1
-        if ev["restante"] <= 0:
-            r["evento"] = None
-    actualizar_alertas(r, r["timestamp"])
-
-
-def cargar_estado():
-    """Recupera las lecturas anteriores para continuar sin saltos."""
-    estado = {}
-    for r in leer_json(ARCHIVO_SENSORES, []):
-        if isinstance(r, dict) and "bar_id" in r and isinstance(r.get("aforo"), dict) \
-                and isinstance(r.get("sensores"), dict) and isinstance(r.get("alertas"), dict):
-            estado[r["bar_id"]] = r
-    return estado
-
-
-def tomar_eventos():
-    """Lee y vacía la cola de eventos forzados desde el panel del Admin."""
-    eventos = leer_json(ARCHIVO_EVENTOS, [])
-    if isinstance(eventos, list) and eventos:
-        escribir_json_seguro(ARCHIVO_EVENTOS, [])
-        return [e for e in eventos if isinstance(e, dict)]
-    return []
-
-
-def tick(estado, ahora=None):
-    ahora = ahora or datetime.now()
-    bares = [b for b in leer_json(ARCHIVO_BARES, [])
-             if isinstance(b, dict) and {"id", "numero", "nombre", "capacidad"} <= b.keys()
-             and b.get("estado") != "cerrado_permanente"]
-    bares.sort(key=lambda b: b["numero"])
-    forzados = tomar_eventos()
-    nuevos = []
-    for bar in bares:
-        r = estado.get(bar["id"]) or registro_inicial(bar, ahora)
-        abierto = bar.get("estado") == "abierto"
-        if abierto:
-            for ev in forzados:
-                if ev.get("numero") == bar["numero"] and evento_disponible(ev.get("tipo")):
-                    r["evento"] = {"tipo": ev["tipo"],
-                                   "restante": random.randint(*EVENTOS[ev["tipo"]]["duracion"])}
-        simular_bar(r, bar, abierto, ahora)
-        nuevos.append(r)
-    estado.clear()
-    estado.update({r["bar_id"]: r for r in nuevos})
-    if not escribir_json_seguro(ARCHIVO_SENSORES, nuevos):
-        print("  aviso: no se pudo escribir sensores.json (en uso); se reintentará.")
-    return nuevos
-
-
-def resumen(nuevos):
-    abiertos = [r for r in nuevos if r["abierto"]]
-    alertas = [f"{t}@{r['numero']}" for r in nuevos for t in r["alertas"]]
-    aforo = sum(r["aforo"]["actual"] for r in abiertos)
-    return (f"[{datetime.now():%H:%M:%S}] {len(nuevos)} locales ({len(abiertos)} abiertos) | "
-            f"aforo total {aforo} | alertas: {', '.join(alertas) or 'ninguna'}")
-
-
-def main():
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, OSError):
-        pass
-    p = argparse.ArgumentParser(description="Simulador autónomo de sensores")
-    p.add_argument("--intervalo", type=float, default=INTERVALO, help="segundos entre lecturas (3-5)")
-    p.add_argument("--una-vez", action="store_true", help="genera una sola lectura y termina")
-    p.add_argument("--forzar", action="store_true", help="arranca aunque parezca haber otro simulador")
-    p.add_argument("--semilla", type=int, help="semilla aleatoria (pruebas reproducibles)")
-    args = p.parse_args()
-    if args.semilla is not None:
-        random.seed(args.semilla)
-
-    REGISTROS.mkdir(parents=True, exist_ok=True)
-    if not args.forzar and not args.una_vez and ARCHIVO_SENSORES.exists() \
-            and time.time() - ARCHIVO_SENSORES.stat().st_mtime < args.intervalo * 3:
-        print("Ya hay otro simulador escribiendo en sensores.json. Ciérralo o usa --forzar.")
-        return 1
-
-    estado = cargar_estado()
-    print(f"Simulador de sensores en marcha (cada {args.intervalo:g} s). Datos: {ARCHIVO_SENSORES}")
-    print("Pulsa Ctrl+C para detenerlo.")
-    try:
+    def bucle_fondo():
         while True:
-            print(resumen(tick(estado)))
-            if args.una_vez:
-                break
-            time.sleep(args.intervalo)
-    except KeyboardInterrupt:
-        print("\nSimulador detenido.")
-    return 0
+            time.sleep(3.0)
+            if auto_activo["valor"]:
+                try:
+                    with lock_tick:
+                        motor.tick()
+                        reconstruir_selector()
+                    page.update()
+                except Exception as ex:
+                    print(f"Error en tick: {ex}")
+
+    threading.Thread(target=bucle_fondo, daemon=True).start()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if "--headless" in sys.argv:
+        m = MotorSimulador()
+        print("Simulador iniciado en modo terminal (--headless) conectado a Supabase.")
+        while True:
+            m.tick()
+            time.sleep(3.0)
+    else:
+        (getattr(ft, "run", None) or ft.app)(iniciar_panel_flet)
