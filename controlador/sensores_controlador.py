@@ -2,10 +2,22 @@
 from datetime import datetime
 
 from modelo.bares_modelo import BaresModelo, ABIERTO, NUMEROS
-from modelo.database_modelo import ErrorAlmacenamiento, a_fecha
+from modelo.gestor_modelo import ErrorAlmacenamiento
 from modelo.reservas_modelo import ReservasModelo
 from modelo.sensores_modelo import SensoresModelo
 from controlador.cache_controlador import CacheMemoria
+
+def a_fecha(valor):
+    """Convierte la marca de tiempo guardada en el JSON ('AAAA-MM-DD HH:MM:SS') en datetime."""
+    if not valor:
+        return None
+    if isinstance(valor, datetime):
+        return valor
+    try:
+        return datetime.fromisoformat(str(valor).replace("T", " ")[:19])
+    except ValueError:
+        return None
+
 
 DATOS_FRESCOS_SEG = 20
 LIMITE_CASI_LLENO = 0.85
@@ -133,7 +145,7 @@ class SensoresControlador:
         self.bares = bares
         self._sesion = sesion
         self.cache = cache or CacheMemoria()
-        self.reservas = reservas or ReservasModelo(sensores.db)
+        self.reservas = reservas or ReservasModelo()
         self._ultima_eval_version = None
 
     @property

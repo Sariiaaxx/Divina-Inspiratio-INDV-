@@ -1,6 +1,6 @@
 """Controlador de reservas de aforo con aprobación, finalización y protocolos."""
 from modelo.bares_modelo import BaresModelo, ABIERTO
-from modelo.database_modelo import ErrorAlmacenamiento
+from modelo.gestor_modelo import BLOQUEO, ErrorAlmacenamiento
 from modelo.reservas_modelo import ReservasModelo, PENDIENTE, ACTIVA, NULA, FINALIZADA
 from modelo.sensores_modelo import SensoresModelo
 from controlador.cache_controlador import CacheMemoria
@@ -77,7 +77,7 @@ class ReservasControlador:
             return False, "La reserva debe ser para al menos 1 persona."
 
         try:
-            with self.reservas.db.transaccion():
+            with BLOQUEO:
                 bar = self.bares.obtener(bar_id)
                 if not bar or bar["estado"] != ABIERTO:
                     return False, "No se puede reservar: el establecimiento está cerrado o bajo protocolo."
@@ -131,7 +131,7 @@ class ReservasControlador:
         if self.rol not in ("propietario", "admin"):
             return False, "Solo el propietario puede aceptar reservas."
         try:
-            with self.reservas.db.transaccion():
+            with BLOQUEO:
                 reserva, bar, error = self._cargar_para_gestion(reserva_id)
                 if error:
                     return False, error

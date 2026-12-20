@@ -1,5 +1,5 @@
 """Controlador de mensajería privada 1 a 1 con filtrado estricto de contactos por rol."""
-from modelo.database_modelo import ErrorAlmacenamiento
+from modelo.gestor_modelo import ErrorAlmacenamiento
 from modelo.mensajes_modelo import MensajesModelo, comunicacion_permitida
 from modelo.usuarios_modelo import UsuariosModel
 from controlador.cache_controlador import CacheMemoria

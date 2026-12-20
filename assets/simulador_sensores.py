@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simulador de sensores en PostgreSQL + Panel de Control Interactivo de los 5 Protocolos.
+"""Simulador de sensores en JSON + Panel de Control Interactivo de los 5 Protocolos.
 
 Uso:
     python assets/simulador_sensores.py             # Abre el panel interactivo en Flet
@@ -19,7 +19,6 @@ if str(RAIZ) not in sys.path:
 import flet as ft
 
 from modelo.bares_modelo import BaresModelo, ABIERTO, TEMPORAL
-from modelo.database_modelo import obtener_bd, ahora
 from modelo.reservas_modelo import ReservasModelo
 from modelo.sensores_modelo import SensoresModelo
 from controlador.sensores_controlador import (
@@ -28,6 +27,10 @@ from controlador.sensores_controlador import (
     UMBRAL_TEMP_FRIO,
     umbral_ruido_actual,
 )
+
+def ahora() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
 
 UNIDADES = {
     "temperatura": "°C",
@@ -40,10 +43,9 @@ UNIDADES = {
 
 class MotorSimulador:
     def __init__(self):
-        self.bd = obtener_bd()
-        self.bares = BaresModelo(self.bd)
-        self.sensores = SensoresModelo(self.bd)
-        self.reservas = ReservasModelo(self.bd)
+        self.bares = BaresModelo()
+        self.sensores = SensoresModelo()
+        self.reservas = ReservasModelo()
         self.estado_actual: dict[str, dict] = {}
         self.forzados: dict[str, dict] = {}
         self.ultimo_mensaje: str = "Listo para simular"
@@ -522,7 +524,7 @@ def iniciar_panel_flet(page: ft.Page):
 if __name__ == "__main__":
     if "--headless" in sys.argv:
         m = MotorSimulador()
-        print("Simulador iniciado en modo terminal (--headless) conectado a Supabase.")
+        print("Simulador iniciado en modo terminal (--headless) guardando en registros/*.json.")
         while True:
             m.tick()
             time.sleep(3.0)
