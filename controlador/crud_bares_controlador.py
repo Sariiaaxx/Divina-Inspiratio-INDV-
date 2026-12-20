@@ -1,5 +1,5 @@
 """Controlador CRUD de locales: permisos por rol, colores y bloqueo por protocolo."""
-from modelo.database_modelo import ErrorAlmacenamiento
+from modelo.gestor_modelo import ErrorAlmacenamiento
 from modelo.bares_modelo import (
     BaresModelo, ABIERTO, TEMPORAL, PERMANENTE, NUMEROS, NumeroOcupado, COLORES_BAR
 )
