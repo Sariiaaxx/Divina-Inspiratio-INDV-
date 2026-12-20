@@ -1,7 +1,7 @@
 """Controlador de reportes de conflictos y alertas en tiempo real para Autoridad/Admin."""
 from modelo.bares_modelo import BaresModelo
 from modelo.conflictos_modelo import ConflictosModelo
-from modelo.database_modelo import ErrorAlmacenamiento
+from modelo.gestor_modelo import ErrorAlmacenamiento
 from controlador.cache_controlador import CacheMemoria
 
 

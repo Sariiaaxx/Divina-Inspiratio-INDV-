@@ -1,8 +1,7 @@
-"""Punto de entrada de Divine Inspiratio (PostgreSQL Supabase + Flet)."""
+"""Punto de entrada de Divine Inspiratio (JSON + Flet)."""
 import flet as ft
 
 from vista import componentes_vista as c
-from modelo.database_modelo import obtener_bd
 from modelo.usuarios_modelo import UsuariosModel
 from modelo.codigos_modelo import CodigosModel
 from modelo.bares_modelo import BaresModelo
@@ -28,16 +27,15 @@ def main(page: ft.Page):
     c.aplicar_tema(page)
     page.padding = 0
 
-    bd = obtener_bd()
     cache = CacheMemoria()
 
-    usuarios = UsuariosModel(bd)
-    codigos = CodigosModel(bd)
-    bares = BaresModelo(bd)
-    sensores_mod = SensoresModelo(bd)
-    reservas_mod = ReservasModelo(bd)
-    conflictos_mod = ConflictosModelo(bd)
-    mensajes_mod = MensajesModelo(bd)
+    usuarios = UsuariosModel()
+    codigos = CodigosModel()
+    bares = BaresModelo()
+    sensores_mod = SensoresModelo()
+    reservas_mod = ReservasModelo()
+    conflictos_mod = ConflictosModelo()
+    mensajes_mod = MensajesModelo()
     prediccion_mod = PrediccionModelo(sensores_mod, bares)
 
     router = AppRouter(page)

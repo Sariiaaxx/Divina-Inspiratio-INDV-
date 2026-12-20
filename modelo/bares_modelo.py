@@ -1,8 +1,11 @@
-"""Modelo de locales (tabla bares) con color personalizado en PostgreSQL."""
+"""Modelo de locales con color personalizado, almacenado en bares.json."""
 import re
 import secrets
+import threading
 
-from modelo.database_modelo import BaseDatos, ErrorIntegridad, obtener_bd
+from modelo.gestor_modelo import GestorModelo
+
+CERROJO = threading.RLock()
 
 ABIERTO = "abierto"
 TEMPORAL = "cerrado_temporal"
@@ -20,7 +23,6 @@ COLORES_BAR = [
     ("#ff8a65", "Terracota"),
     ("#aed581", "Lima Suave"),
 ]
-COLUMNAS = "id, nombre, capacidad, numero, color, estado, cerrado_por, propietario_id, apertura, cierre"
 
 
 class NumeroOcupado(ValueError):
@@ -28,26 +30,27 @@ class NumeroOcupado(ValueError):
 
 
 class BaresModelo:
-    def __init__(self, bd: BaseDatos = None):
-        self.db = bd or obtener_bd()
+    def __init__(self):
+        self._gestor = GestorModelo("bares.json")
+
+    def _leer(self) -> list:
+        return list(self._gestor.leer() or [])
 
     def listar_todos(self) -> list:
-        return self.db.consultar(f"SELECT {COLUMNAS} FROM bares ORDER BY numero, nombre")
+        return sorted(self._leer(), key=lambda b: (b["numero"], b["nombre"]))
 
     def listar_activos(self) -> list:
-        return self.db.consultar(
-            f"SELECT {COLUMNAS} FROM bares WHERE estado <> ? ORDER BY numero", (PERMANENTE,))
+        return sorted((b for b in self._leer() if b["estado"] != PERMANENTE), key=lambda b: b["numero"])
 
     def obtener(self, bar_id: str):
-        return self.db.uno(f"SELECT {COLUMNAS} FROM bares WHERE id = ?", (bar_id,))
+        return next((b for b in self._leer() if b["id"] == bar_id), None)
 
     def por_propietario(self, uid: str):
-        return self.db.uno(
-            f"SELECT {COLUMNAS} FROM bares WHERE propietario_id = ? AND estado <> ?", (uid, PERMANENTE))
+        return next(
+            (b for b in self._leer() if b["propietario_id"] == uid and b["estado"] != PERMANENTE), None)
 
     def numeros_ocupados(self) -> list:
-        return [f["numero"] for f in self.db.consultar(
-            "SELECT numero FROM bares WHERE estado <> ? ORDER BY numero", (PERMANENTE,))]
+        return sorted(b["numero"] for b in self._leer() if b["estado"] != PERMANENTE)
 
     @staticmethod
     def _entero(valor, campo):
@@ -81,40 +84,54 @@ class BaresModelo:
             "numero": numero, "color": color, "estado": ABIERTO, "cerrado_por": None,
             "propietario_id": propietario_id, "apertura": apertura, "cierre": cierre,
         }
-        try:
-            with self.db.transaccion():
-                if self.por_propietario(propietario_id):
-                    raise ValueError("Ya tienes un local dado de alta. Solo se permite uno por propietario.")
-                if numero in self.numeros_ocupados():
-                    raise NumeroOcupado(f"El número {numero} de la calle ya está ocupado.")
-                self.db.ejecutar(
-                    f"INSERT INTO bares ({COLUMNAS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    tuple(bar[k] for k in COLUMNAS.split(", ")))
-        except ErrorIntegridad:
-            raise NumeroOcupado(f"El número {numero} ya está ocupado o ya tienes un local.")
+        with CERROJO:
+            bares = self._leer()
+            activos = [b for b in bares if b["estado"] != PERMANENTE]
+            if any(b["propietario_id"] == propietario_id for b in activos):
+                raise ValueError("Ya tienes un local dado de alta. Solo se permite uno por propietario.")
+            if any(b["numero"] == numero for b in activos):
+                raise NumeroOcupado(f"El número {numero} de la calle ya está ocupado.")
+            bares.append(bar)
+            self._gestor.guardar(bares)
         return bar
+
+    def _modificar(self, bar_id, cambios: dict):
+        with CERROJO:
+            bares = self._leer()
+            bar = next((b for b in bares if b["id"] == bar_id), None)
+            if bar is None:
+                raise ValueError("El local no existe.")
+            bar.update(cambios)
+            self._gestor.guardar(bares)
+            return bar
 
     def actualizar(self, bar_id, nombre, capacidad, apertura, cierre, color="#7c9bff"):
         nombre, capacidad, apertura, cierre, color = self._validar(nombre, capacidad, apertura, cierre, color)
-        n = self.db.ejecutar(
-            "UPDATE bares SET nombre = ?, capacidad = ?, color = ?, apertura = ?, cierre = ? WHERE id = ?",
-            (nombre, capacidad, color, apertura, cierre, bar_id))
-        if n == 0:
-            raise ValueError("El local no existe.")
-        return self.obtener(bar_id)
+        return self._modificar(bar_id, {
+            "nombre": nombre, "capacidad": capacidad, "color": color,
+            "apertura": apertura, "cierre": cierre})
 
     def cambiar_estado(self, bar_id, estado, cerrado_por=None):
-        n = self.db.ejecutar(
-            "UPDATE bares SET estado = ?, cerrado_por = ? WHERE id = ?",
-            (estado, None if estado == ABIERTO else cerrado_por, bar_id))
-        if n == 0:
-            raise ValueError("El local no existe.")
-        return self.obtener(bar_id)
+        return self._modificar(bar_id, {
+            "estado": estado, "cerrado_por": None if estado == ABIERTO else cerrado_por})
 
     def cerrar_todos_por_protocolo(self) -> int:
-        return self.db.ejecutar(
-            "UPDATE bares SET estado = ?, cerrado_por = 'protocolo' WHERE estado = ?",
-            (TEMPORAL, ABIERTO))
+        with CERROJO:
+            bares = self._leer()
+            n = 0
+            for b in bares:
+                if b["estado"] == ABIERTO:
+                    b["estado"], b["cerrado_por"] = TEMPORAL, "protocolo"
+                    n += 1
+            if n:
+                self._gestor.guardar(bares)
+            return n
 
     def eliminar(self, bar_id) -> bool:
-        return self.db.ejecutar("DELETE FROM bares WHERE id = ?", (bar_id,)) > 0
+        with CERROJO:
+            bares = self._leer()
+            restantes = [b for b in bares if b["id"] != bar_id]
+            if len(restantes) == len(bares):
+                return False
+            self._gestor.guardar(restantes)
+            return True

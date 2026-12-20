@@ -1,6 +1,6 @@
 """Controlador de predicción instantánea en tiempo real."""
 from modelo.bares_modelo import BaresModelo
-from modelo.database_modelo import ErrorAlmacenamiento
+from modelo.gestor_modelo import ErrorAlmacenamiento
 from modelo.prediccion_modelo import PrediccionModelo
 from controlador.cache_controlador import CacheMemoria
 

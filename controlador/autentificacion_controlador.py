@@ -1,7 +1,7 @@
 """Controlador de autenticación, registro, gestión de usuarios y códigos de invitación."""
 from modelo.bares_modelo import BaresModelo
 from modelo.codigos_modelo import CodigosModel
-from modelo.database_modelo import ErrorAlmacenamiento
+from modelo.gestor_modelo import ErrorAlmacenamiento
 from modelo.usuarios_modelo import ROLES, UsuarioExistente, UsuariosModel
 from controlador.cache_controlador import CacheMemoria
 

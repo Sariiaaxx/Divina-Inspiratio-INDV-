@@ -282,3 +282,16 @@ class LoginVista:
             self._mostrar_mensaje(msg)
             notificar(self.page, msg, error=True)
             self.page.update()
+            return
+
+        if self.modo == "registro":
+            # Registro correcto: avisar, limpiar el formulario y volver al inicio de sesión
+            # (el correo se conserva para que solo haya que escribir la contraseña).
+            for c in (self.nombre, self.password, self.confirmar, self.codigo):
+                c.value = ""
+            self.rol.value = "vecino"
+            self.modo = "login"
+            self._aplicar_modo()
+            self._mostrar_mensaje(msg, error=False)
+            notificar(self.page, msg, error=False)
+            self.page.update()

@@ -1,4 +1,4 @@
-"""Modelo de reservas de aforo (tabla reservas) en PostgreSQL.
+"""Modelo de reservas de aforo, almacenado en reservas.json.
 
 Ciclo de vida de una reserva:
     PENDIENTE -> ACTIVA (aceptada por el propietario) -> FINALIZADA (libera el aforo)
@@ -9,8 +9,9 @@ Ciclo de vida de una reserva:
 Solo las reservas ACTIVA suman al aforo.
 """
 import secrets
+from datetime import datetime
 
-from modelo.database_modelo import BaseDatos, ahora, obtener_bd
+from modelo.gestor_modelo import BLOQUEO as CERROJO, GestorModelo
 
 PENDIENTE = "pendiente"
 ACTIVA = "activa"
@@ -24,59 +25,59 @@ COMPLETADA = "completada"
 ESTADOS_VIVOS = (PENDIENTE, ACTIVA)
 
 
+def ahora() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 class ReservasModelo:
-    def __init__(self, bd: BaseDatos | None = None):
-        self.db = bd or obtener_bd()
+    def __init__(self):
+        self._gestor = GestorModelo("reservas.json")
+        self._bares = GestorModelo("bares.json")
+        self._usuarios = GestorModelo("usuarios.json")
+
+    def _leer(self) -> list:
+        return list(self._gestor.leer() or [])
 
     # ---------- aforo ----------
+    def _plazas(self, bar_id: str, estado: str) -> int:
+        return sum(int(r["personas"]) for r in self._leer()
+                   if r["bar_id"] == bar_id and r["estado"] == estado)
+
     def plazas_reservadas(self, bar_id: str) -> int:
         """Plazas de reservas ACEPTADAS (son las que suman al aforo)."""
-        fila = self.db.uno(
-            "SELECT COALESCE(SUM(personas), 0) AS total FROM reservas WHERE bar_id = ? AND estado = ?",
-            (bar_id, ACTIVA),
-        )
-        return int(fila["total"]) if fila else 0
+        return self._plazas(bar_id, ACTIVA)
 
     def plazas_pendientes(self, bar_id: str) -> int:
         """Plazas de solicitudes todavía pendientes de aprobar."""
-        fila = self.db.uno(
-            "SELECT COALESCE(SUM(personas), 0) AS total FROM reservas WHERE bar_id = ? AND estado = ?",
-            (bar_id, PENDIENTE),
-        )
-        return int(fila["total"]) if fila else 0
+        return self._plazas(bar_id, PENDIENTE)
 
     def plazas_por_bar(self) -> dict[str, int]:
-        filas = self.db.consultar(
-            "SELECT bar_id, COALESCE(SUM(personas), 0) AS total FROM reservas "
-            "WHERE estado = ? GROUP BY bar_id",
-            (ACTIVA,),
-        )
-        return {f["bar_id"]: int(f["total"]) for f in filas}
+        total: dict[str, int] = {}
+        for r in self._leer():
+            if r["estado"] == ACTIVA:
+                total[r["bar_id"]] = total.get(r["bar_id"], 0) + int(r["personas"])
+        return total
 
     # ---------- consultas ----------
     def obtener(self, reserva_id: str) -> dict | None:
-        return self.db.uno("SELECT * FROM reservas WHERE id = ?", (reserva_id,))
+        return next((r for r in self._leer() if r["id"] == reserva_id), None)
 
     def listar_por_usuario(self, usuario_id: str) -> list[dict]:
-        return self.db.consultar(
-            "SELECT r.*, b.nombre AS bar_nombre, b.numero AS bar_numero "
-            "FROM reservas r "
-            "JOIN bares b ON b.id = r.bar_id "
-            "WHERE r.usuario_id = ? "
-            "ORDER BY r.creado DESC LIMIT 50",
-            (usuario_id,),
-        )
+        bares = {b["id"]: b for b in (self._bares.leer() or [])}
+        filas = [r for r in self._leer() if r["usuario_id"] == usuario_id and r["bar_id"] in bares]
+        filas.sort(key=lambda r: r["creado"], reverse=True)
+        return [
+            {**r, "bar_nombre": bares[r["bar_id"]]["nombre"], "bar_numero": bares[r["bar_id"]]["numero"]}
+            for r in filas[:50]
+        ]
 
     def listar_por_bar(self, bar_id: str) -> list[dict]:
         """Reservas pendientes y aceptadas de un local (pendientes primero)."""
-        return self.db.consultar(
-            "SELECT r.*, u.nombre AS usuario_nombre "
-            "FROM reservas r "
-            "JOIN usuarios u ON u.id = r.usuario_id "
-            "WHERE r.bar_id = ? AND r.estado IN (?, ?) "
-            "ORDER BY CASE WHEN r.estado = ? THEN 0 ELSE 1 END, r.creado ASC",
-            (bar_id, PENDIENTE, ACTIVA, PENDIENTE),
-        )
+        usuarios = {u["id"]: u for u in (self._usuarios.leer() or [])}
+        filas = [r for r in self._leer()
+                 if r["bar_id"] == bar_id and r["estado"] in ESTADOS_VIVOS and r["usuario_id"] in usuarios]
+        filas.sort(key=lambda r: (0 if r["estado"] == PENDIENTE else 1, r["creado"]))
+        return [{**r, "usuario_nombre": usuarios[r["usuario_id"]]["nombre"]} for r in filas]
 
     # ---------- escritura ----------
     def crear(self, bar_id: str, usuario_id: str, personas: int, motivo: str, firma: str) -> dict:
@@ -90,51 +91,56 @@ class ReservasModelo:
         if personas < 1:
             raise ValueError("La reserva debe ser para al menos 1 persona.")
 
-        rid = secrets.token_hex(6)
-        ts = ahora()
-        self.db.ejecutar(
-            "INSERT INTO reservas (id, bar_id, usuario_id, personas, motivo, firma, estado, creado) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (rid, bar_id, usuario_id, personas, motivo[:140], firma[:80], PENDIENTE, ts),
-        )
-        return self.db.uno("SELECT * FROM reservas WHERE id = ?", (rid,))
+        reserva = {
+            "id": secrets.token_hex(6), "bar_id": bar_id, "usuario_id": usuario_id,
+            "personas": personas, "motivo": motivo[:140], "firma": firma[:80],
+            "estado": PENDIENTE, "creado": ahora(), "motivo_cancelacion": None,
+        }
+        with CERROJO:
+            reservas = self._leer()
+            reservas.append(reserva)
+            self._gestor.guardar(reservas)
+        return reserva
+
+    def _cambiar(self, condicion, cambios: dict) -> int:
+        """Aplica `cambios` a todas las reservas que cumplan `condicion`, de forma atómica."""
+        with CERROJO:
+            reservas = self._leer()
+            n = 0
+            for r in reservas:
+                if condicion(r):
+                    r.update(cambios)
+                    n += 1
+            if n:
+                self._gestor.guardar(reservas)
+            return n
 
     def cambiar_estado(self, reserva_id: str, nuevo_estado: str, estado_esperado: str,
                        motivo: str | None = None) -> bool:
         """Cambia el estado solo si la reserva sigue en `estado_esperado`.
 
-        Es atómico (un único UPDATE ... WHERE estado = esperado), así que dos
-        clics seguidos no pueden aceptar / finalizar la misma reserva dos veces.
+        Es atómico (todo ocurre bajo el bloqueo), así que dos clics seguidos
+        no pueden aceptar / finalizar la misma reserva dos veces.
         """
-        if motivo is None:
-            n = self.db.ejecutar(
-                "UPDATE reservas SET estado = ? WHERE id = ? AND estado = ?",
-                (nuevo_estado, reserva_id, estado_esperado),
-            )
-        else:
-            n = self.db.ejecutar(
-                "UPDATE reservas SET estado = ?, motivo_cancelacion = ? WHERE id = ? AND estado = ?",
-                (nuevo_estado, motivo[:180], reserva_id, estado_esperado),
-            )
-        return n == 1
+        cambios = {"estado": nuevo_estado}
+        if motivo is not None:
+            cambios["motivo_cancelacion"] = motivo[:180]
+        return self._cambiar(
+            lambda r: r["id"] == reserva_id and r["estado"] == estado_esperado, cambios) == 1
 
     def cancelar_usuario(self, reserva_id: str, usuario_id: str) -> bool:
         """El vecino cancela su reserva (pendiente o ya aceptada)."""
-        return self.db.ejecutar(
-            "UPDATE reservas SET estado = ?, motivo_cancelacion = 'Cancelada por el usuario' "
-            "WHERE id = ? AND usuario_id = ? AND estado IN (?, ?)",
-            (CANCELADA, reserva_id, usuario_id, PENDIENTE, ACTIVA),
-        ) == 1
+        return self._cambiar(
+            lambda r: r["id"] == reserva_id and r["usuario_id"] == usuario_id
+            and r["estado"] in ESTADOS_VIVOS,
+            {"estado": CANCELADA, "motivo_cancelacion": "Cancelada por el usuario"}) == 1
 
     def cancelar_por_bar(self, bar_id: str, motivo: str) -> int:
-        return self.db.ejecutar(
-            "UPDATE reservas SET estado = ?, motivo_cancelacion = ? "
-            "WHERE bar_id = ? AND estado IN (?, ?)",
-            (CANCELADA_PROTOCOLO, motivo[:180], bar_id, PENDIENTE, ACTIVA),
-        )
+        return self._cambiar(
+            lambda r: r["bar_id"] == bar_id and r["estado"] in ESTADOS_VIVOS,
+            {"estado": CANCELADA_PROTOCOLO, "motivo_cancelacion": motivo[:180]})
 
     def cancelar_todas_protocolo(self, motivo: str) -> int:
-        return self.db.ejecutar(
-            "UPDATE reservas SET estado = ?, motivo_cancelacion = ? WHERE estado IN (?, ?)",
-            (CANCELADA_PROTOCOLO, motivo[:180], PENDIENTE, ACTIVA),
-        )
+        return self._cambiar(
+            lambda r: r["estado"] in ESTADOS_VIVOS,
+            {"estado": CANCELADA_PROTOCOLO, "motivo_cancelacion": motivo[:180]})
